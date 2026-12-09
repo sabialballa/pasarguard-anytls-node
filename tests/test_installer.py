@@ -54,6 +54,25 @@ class InstallerTests(unittest.TestCase):
         self.addCleanup(temp.cleanup)
         self.tmp = Path(temp.name)
 
+    def test_english_prompts_and_firewall_default(self):
+        opts = SimpleNamespace(ip=None, bind=None, domain=None, port=None, firewall_confirmed=False)
+        prompts = []
+        answers = iter(["192.0.2.10", "second.example.org", "", ""])
+
+        def fake_ask(text, default=""):
+            prompts.append(text)
+            return next(answers) or default
+
+        with patch.dict(M, {"ask": fake_ask, "check_ports": lambda *a: None}):
+            with self.assertRaisesRegex(ValueError, "restrict access to the management port"):
+                M["single_install"](opts)
+        self.assertIn("Node IPv4 address", prompts[0])
+        self.assertIn("TLS certificate", prompts[1])
+        self.assertEqual(prompts[2], "AnyTLS TCP port")
+        self.assertIn("192.0.2.10:62050", prompts[3])
+        self.assertTrue(prompts[3].endswith("(y/N)"))
+        self.assertTrue(all(prompt.isascii() for prompt in prompts))
+
     def test_domain_and_management_bind(self):
         self.assertEqual(M["domain_name"]("Node2.Example.org."), "node2.example.org")
         for value in ("*.example.com", "../host", "1.2.3.4", "https://example.org", "node:443"):
@@ -164,6 +183,9 @@ class InstallerTests(unittest.TestCase):
             self.assertEqual(calls.count("create"), 1)
             self.assertEqual(calls.count("start"), 1)
             self.assertNotIn(token, out.getvalue())
+            self.assertIn("Panel settings", out.getvalue())
+            self.assertIn("create a host for AnyTLS-N2", out.getvalue())
+            self.assertNotRegex(out.getvalue(), r"[\u0600-\u06ff]")
             self.assertEqual(env, (root / "node.env").read_text())
 
     @unittest.skipUnless(shutil.which("openssl"), "requires OpenSSL CLI")

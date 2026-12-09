@@ -49,14 +49,15 @@ def ask(text, default=""):
         with open("/dev/tty", "r", encoding="utf-8") as tty:
             print(text + (" [" + default + "]" if default else "") + " > ", end="", flush=True)
             line = tty.readline()
-            ensure(line, "ترمینال تعاملی در دسترس نیست.")
+            ensure(line, "The terminal closed before you entered a response.")
             return line.strip() or default
     except OSError:
         raise ValueError("This prompt requires an interactive terminal. See --help.")
 
 
 def confirm(text):
-    return ask(text + " (y/N)", "n").lower() in ("y", "yes", "بله")
+    # Keep accepting the Persian equivalent of "yes" for existing users.
+    return ask(text + " (y/N)").lower() in ("y", "yes", "\u0628\u0644\u0647")
 
 
 def run(*args, capture=False, interactive=False):
@@ -73,7 +74,7 @@ def require_tools(names):
         return
     ensure(shutil.which("apt-get"), "Missing tools: " + ", ".join(missing))
     packages = [{"docker": "docker.io"}.get(n, n) for n in missing]
-    ensure(confirm("این بسته‌ها با apt نصب شوند؟ " + " ".join(packages)), "نصب وابستگی‌ها انجام نشد.")
+    ensure(confirm(f"Install {' '.join(packages)} with apt?"), "Dependency installation cancelled.")
     run("apt-get", "update")
     run("apt-get", "install", "-y", "--no-remove", *packages)
     ensure(all(shutil.which(n) for n in names), "A required command is still missing.")
@@ -153,7 +154,7 @@ def tls_inputs(domain, cert, key):
     chain = Path(cert) if cert else live / "fullchain.pem"
     secret = Path(key) if key else live / "privkey.pem"
     if not cert and not chain.exists() and not secret.exists():
-        ensure(confirm("گواهی پیدا نشد. برای این دامنه با Certbot روی پورت 80 گواهی بگیریم؟"),
+        ensure(confirm(f"No certificate found for {domain}. Use Certbot on TCP port 80 to request one?"),
                "Provide --cert and --key, or obtain a public TLS certificate first.")
         require_tools(["certbot"])
         run("certbot", "certonly", "--standalone", "--cert-name", domain, "-d", domain,
@@ -244,24 +245,26 @@ def healthy(root, meta):
 
 
 def panel_info(meta):
-    print("\nتنظیمات پنل")
+    print("\nPanel settings")
     print(f"Address = {meta['ip']}    gRPC = {MGMT}    Xray API = {XRAY_API}")
     print(f"Host / SNI = {meta['domain']}    AnyTLS TCP = {meta['port']}    Tag = {TAG}")
     print(f"Core JSON:  cat {ROOT}/core.json")
     print(f"Server CA:  cat {ROOT}/server-ca.pem")
     print(f"API Key:    sed -n 's/^API_KEY=//p' {ROOT}/node.env")
-    print("کلید API را فقط در پنل وارد کنید. فایل کلید خصوصی را به پنل ندهید.")
-    print("پس از ثبت نود و اعمال پروفایل، یک هاست بسازید و تگ جدید را به گروه AnyTLS اضافه کنید.")
+    print("Enter the API key only in the panel. Never upload the private key.")
+    print(f"After adding the node and applying the core profile, create a host for {TAG} "
+          "and add this tag to the AnyTLS group.")
+
 
 def single_install(args):
-    addr = valid_ip(args.ip or ask("آی‌پی نود دوم که پنل به آن وصل می‌شود"))
+    addr = valid_ip(args.ip or ask("Node IPv4 address the panel will connect to"))
     bind_ip = valid_ip(args.bind or addr)
-    domain = domain_name(args.domain or ask("دامنهٔ گواهی نود دوم"))
-    port = args.port if args.port is not None else int(ask("پورت TCP برای AnyTLS", "443"))
+    domain = domain_name(args.domain or ask("Domain name on this node's TLS certificate"))
+    port = args.port if args.port is not None else int(ask("AnyTLS TCP port", "443"))
     check_ports(bind_ip, port)
     if not args.firewall_confirmed:
-        ensure(confirm(f"ورودی TCP روی {bind_ip}:{MGMT} را فقط به آی‌پی پنل محدود کرده‌اید؟"),
-               "ابتدا در فایروال نود دسترسی پورت مدیریت را به مبدأ پنل محدود کنید.")
+        ensure(confirm(f"Does the firewall allow only the panel's IP address to reach {bind_ip}:{MGMT} over TCP?"),
+               "First, restrict access to the management port to the panel's IP address in the node firewall.")
     require_tools(["docker", "openssl"])
     run("docker", "info", "--format", "{{.ServerVersion}}", capture=True)
     names = run("docker", "ps", "-a", "--format", "{{.Names}}", capture=True)
@@ -269,7 +272,7 @@ def single_install(args):
     cert, key = tls_inputs(domain, args.cert, args.key)
     meta = dict(ip=addr, bind=bind_ip, domain=domain, port=port, cert=cert, key=key,
                 install_id=uuid.uuid4().hex)
-    print("در حال بررسی گواهی و دریافت نود ...", flush=True)
+    print("Checking the TLS certificate and downloading the node...", flush=True)
     if not ROOT.parent.exists():
         ROOT.parent.mkdir(mode=0o755)
     with tempfile.TemporaryDirectory(prefix=".pg-anytls-stage-", dir=ROOT.parent) as temp:
@@ -300,12 +303,13 @@ def start(meta):
     if run("docker", "inspect", "-f", "{{.State.Running}}", NAME, capture=True) != "true":
         run("docker", "start", NAME, capture=True)
     healthy(ROOT, meta)
-    print("ارتباط مدیریت نود با TLS و HTTP/2 آماده است. ورودی کاربران بعد از اعمال پروفایل فعال می‌شود.")
+    print("Node management is ready over TLS and HTTP/2. "
+          "Users can connect once you apply the core profile in the panel.")
     panel_info(meta)
 
 
 def main():
-    parser = argparse.ArgumentParser(description="PasarGuard AnyTLS + Xray | dedicated Linux amd64 node")
+    parser = argparse.ArgumentParser(prog="install.sh", description="PasarGuard AnyTLS + Xray | dedicated Linux amd64 node")
     parser.add_argument("--ip", help="IPv4 address entered in the panel for this node")
     parser.add_argument("--bind", help="Local IPv4 for management, if different behind NAT")
     parser.add_argument("--domain", help="Public TLS DNS name for AnyTLS")
@@ -338,7 +342,7 @@ def main():
             panel_info(meta)
         elif args.refresh_tls:
             update_tls(ROOT, meta)
-            print("گواهی معتبر جایگزین شد. نود ظرف یک دقیقه آن را دوباره می‌خواند.")
+            print("TLS certificate updated. The node will reload it within one minute.")
         else:
             start(meta)
         return
