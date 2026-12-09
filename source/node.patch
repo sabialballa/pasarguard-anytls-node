@@ -1,0 +1,1133 @@
+diff --git a/backend/singbox/client_test.go b/backend/singbox/client_test.go
+new file mode 100644
+index 0000000..7a50fb6
+--- /dev/null
++++ b/backend/singbox/client_test.go
+@@ -0,0 +1,87 @@
++package singbox
++
++import (
++	"context"
++	"net"
++	"testing"
++	"time"
++
++	"github.com/pasarguard/node/common"
++	"github.com/sagernet/sing-box/adapter"
++	"github.com/sagernet/sing-box/log"
++	"github.com/sagernet/sing-box/option"
++	"github.com/sagernet/sing-box/protocol/anytls"
++	M "github.com/sagernet/sing/common/metadata"
++)
++
++// Use real TLS, two independent sing-box clients and a local-only target.
++// A failed login must not count as a successful routing rejection.
++func TestPrivateDestinationOverAnyTLS(t *testing.T) {
++	in := sample(t)
++	in.Port = 0
++	var users []*common.User
++	for _, id := range []string{"17", "18"} {
++		users = append(users, &common.User{Email: id, Proxies: &common.Proxy{
++			Vless: &common.Vless{Id: exampleUUID},
++		}, Inbounds: []string{in.Tag}})
++	}
++	c, err := New(Config{[]Inbound{in}}, users)
++	if err != nil {
++		t.Fatal(err)
++	}
++	defer c.Shutdown()
++	target, err := net.ListenTCP("tcp4", &net.TCPAddr{IP: net.IPv4(127, 0, 0, 1)})
++	if err != nil {
++		t.Fatal(err)
++	}
++	defer target.Close()
++	logger := log.NewNOPFactory().Logger()
++	for _, user := range users {
++		ctx, cancel := context.WithTimeout(c.ctx, 5*time.Second)
++		defer cancel()
++		client, err := anytls.NewOutbound(ctx, c.Router, logger, "test-client", option.AnyTLSOutboundOptions{
++			ServerOptions: option.ServerOptions{
++				Server: in.Listen, ServerPort: uint16(c.listeners[0].socket.Addr().(*net.TCPAddr).Port),
++			},
++			OutboundTLSOptionsContainer: option.OutboundTLSOptionsContainer{TLS: &option.OutboundTLSOptions{
++				Enabled: true, ServerName: in.ServerName, CertificatePath: in.Cert,
++			}},
++			Password: password(user.GetEmail(), exampleUUID),
++		})
++		if err != nil {
++			t.Fatal(err)
++		}
++		scope := adapter.NewScope(ctx, logger)
++		defer scope.Close()
++		if err := client.(adapter.Lifecycle).Start(adapter.StartStateInitialize, scope); err != nil {
++			t.Fatal(err)
++		}
++		conn, err := client.DialContext(ctx, "tcp", M.SocksaddrFromNet(target.Addr()))
++		if err != nil {
++			t.Fatal(err)
++		}
++		_ = conn.SetDeadline(time.Now().Add(3 * time.Second))
++		_, _ = conn.Write([]byte("test"))
++		_, readErr := conn.Read(make([]byte, 1))
++		conn.Close()
++		if readErr == nil {
++			t.Fatal("private destination delivered data")
++		}
++		if e, ok := readErr.(net.Error); ok && e.Timeout() {
++			t.Fatal("private stream hung")
++		}
++		c.meter.mu.Lock()
++		admitted := c.meter.values[counterKey{"user", user.GetEmail()}] != nil
++		c.meter.mu.Unlock()
++		if !admitted {
++			t.Fatalf("user %s never authenticated", user.GetEmail())
++		}
++	}
++	_ = target.SetDeadline(time.Now().Add(150 * time.Millisecond))
++	if conn, err := target.Accept(); err == nil {
++		conn.Close()
++		t.Fatal("private destination received a connection")
++	} else if e, ok := err.(net.Error); !ok || !e.Timeout() {
++		t.Fatal(err)
++	}
++}
+diff --git a/backend/singbox/config.go b/backend/singbox/config.go
+new file mode 100644
+index 0000000..3191a81
+--- /dev/null
++++ b/backend/singbox/config.go
+@@ -0,0 +1,125 @@
++package singbox
++
++import (
++	"crypto/hmac"
++	"crypto/sha256"
++	"crypto/tls"
++	"crypto/x509"
++	"encoding/base64"
++	"encoding/json"
++	"errors"
++	"fmt"
++	"net"
++	"net/netip"
++	"path/filepath"
++	"strconv"
++	"strings"
++	"time"
++)
++
++// Config is carried in the existing authenticated node bridge. Xray only sees
++// the outer profile, without this extension. Certificate files stay on the node.
++type Config struct {
++	Inbounds []Inbound `json:"inbounds"`
++}
++type Inbound struct {
++	Type       string `json:"type"`
++	Tag        string `json:"tag"`
++	Listen     string `json:"listen"`
++	Port       uint16 `json:"listen_port"`
++	ServerName string `json:"server_name"`
++	Cert       string `json:"certificate_path"`
++	Key        string `json:"key_path"`
++}
++
++func (in Inbound) address() string {
++	return net.JoinHostPort(in.Listen, strconv.Itoa(int(in.Port)))
++}
++
++func (in Inbound) certificate() (*tls.Certificate, error) {
++	for _, path := range []string{in.Cert, in.Key} {
++		if !filepath.IsAbs(path) || filepath.Clean(path) != path {
++			return nil, errors.New("certificate and key must be absolute node paths")
++		}
++	}
++	pair, err := tls.LoadX509KeyPair(in.Cert, in.Key)
++	if err != nil {
++		return nil, fmt.Errorf("load TLS pair for %s: %w", in.Tag, err)
++	}
++	leaf, err := x509.ParseCertificate(pair.Certificate[0])
++	if err != nil {
++		return nil, err
++	}
++	now := time.Now()
++	if now.Before(leaf.NotBefore) || !now.Before(leaf.NotAfter) {
++		return nil, errors.New("AnyTLS certificate is outside its validity period")
++	}
++	if err = leaf.VerifyHostname(in.ServerName); err != nil {
++		return nil, err
++	}
++	pair.Leaf = leaf
++	return &pair, nil
++}
++
++func Parse(raw string, excluded []string) (Config, error) {
++	var p struct {
++		Box *Config `json:"singBox"`
++		X   []struct {
++			Tag  string
++			Port any
++		} `json:"inbounds"`
++	}
++	if err := json.Unmarshal([]byte(raw), &p); err != nil {
++		return Config{}, err
++	}
++	if p.Box == nil || len(p.Box.Inbounds) == 0 {
++		return Config{}, nil
++	}
++	tags := map[string]bool{}
++	for _, v := range excluded {
++		tags[v] = true
++	}
++	for _, v := range p.X {
++		tags[v.Tag] = true
++	}
++	ports := map[uint16]bool{}
++	for _, in := range p.Box.Inbounds {
++		if in.Type != "anytls" || strings.TrimSpace(in.Tag) == "" || tags[in.Tag] || strings.ContainsAny(in.Tag, ",\r\n") || strings.Contains(in.Tag, "<=>") || strings.Contains(in.Tag, ">>>") {
++			return Config{}, errors.New("invalid or duplicate managed AnyTLS tag")
++		}
++		if _, err := netip.ParseAddr(in.Listen); err != nil || in.Port == 0 || ports[in.Port] {
++			return Config{}, fmt.Errorf("invalid or duplicate AnyTLS listener %s", in.Tag)
++		}
++		for _, v := range p.X {
++			for _, span := range strings.Split(fmt.Sprint(v.Port), ",") {
++				lo, hi, rng := strings.Cut(strings.TrimSpace(span), "-")
++				a, e := strconv.Atoi(lo)
++				b := a
++				if rng {
++					var e2 error
++					b, e2 = strconv.Atoi(hi)
++					if e2 != nil {
++						continue
++					}
++				}
++				if e == nil && a <= int(in.Port) && int(in.Port) <= b {
++					return Config{}, fmt.Errorf("port %d conflicts with Xray", in.Port)
++				}
++			}
++		}
++		if _, err := in.certificate(); err != nil {
++			return Config{}, err
++		}
++		tags[in.Tag] = true
++		ports[in.Port] = true
++	}
++	return *p.Box, nil
++}
++
++// Use the existing high-entropy UUID as key material, with a separate
++// domain and user ID. Never send the UUID as an AnyTLS password.
++func password(id, uuid string) string {
++	h := hmac.New(sha256.New, []byte(strings.ToLower(uuid)))
++	h.Write([]byte("pasarguard/anytls/v1/" + id))
++	return base64.RawURLEncoding.EncodeToString(h.Sum(nil))
++}
+diff --git a/backend/singbox/core.go b/backend/singbox/core.go
+new file mode 100644
+index 0000000..706d605
+--- /dev/null
++++ b/backend/singbox/core.go
+@@ -0,0 +1,287 @@
++package singbox
++
++import (
++	"context"
++	"crypto/tls"
++	"errors"
++	"fmt"
++	"maps"
++	"net"
++	"slices"
++	"sync"
++	"sync/atomic"
++	"time"
++
++	"github.com/pasarguard/node/common"
++	box "github.com/sagernet/sing-box"
++	"github.com/sagernet/sing-box/adapter"
++	"github.com/sagernet/sing-box/adapter/certificate"
++	"github.com/sagernet/sing-box/adapter/endpoint"
++	"github.com/sagernet/sing-box/adapter/inbound"
++	"github.com/sagernet/sing-box/adapter/outbound"
++	"github.com/sagernet/sing-box/adapter/service"
++	C "github.com/sagernet/sing-box/constant"
++	"github.com/sagernet/sing-box/dns"
++	"github.com/sagernet/sing-box/dns/transport/local"
++	"github.com/sagernet/sing-box/log"
++	"github.com/sagernet/sing-box/option"
++	"github.com/sagernet/sing-box/protocol/anytls"
++	"github.com/sagernet/sing-box/protocol/direct"
++	"github.com/sagernet/sing/common/bufio"
++	M "github.com/sagernet/sing/common/metadata"
++	N "github.com/sagernet/sing/common/network"
++)
++
++// The node owns the TCP sockets, so changing one user's access does not
++// restart either core or disconnect unrelated authenticated sessions.
++// Each immutable generation uses sing-box's real AnyTLS inbound and router.
++type generation struct {
++	handler *anytls.Inbound
++	keys    map[string]string
++}
++type listener struct {
++	cfg    Inbound
++	socket net.Listener
++	active *generation
++	cert   atomic.Pointer[tls.Certificate]
++}
++type session struct {
++	ln   *listener
++	conn net.Conn
++	gen  *generation
++	user string
++}
++type sessionKey struct{}
++type Core struct {
++	adapter.Router
++	ctx       context.Context
++	cancel    context.CancelFunc
++	engine    *box.Box
++	mu        sync.Mutex
++	closed    bool
++	failed    atomic.Bool
++	listeners []*listener
++	sessions  map[*session]struct{}
++	meter     counters
++}
++
++func New(config Config, users []*common.User) (*Core, error) {
++	ctx, cancel := context.WithCancel(context.Background())
++	ir, or, dr := inbound.NewRegistry(), outbound.NewRegistry(), dns.NewTransportRegistry()
++	anytls.RegisterInbound(ir)
++	direct.RegisterOutbound(or)
++	local.RegisterTransport(dr)
++	ctx = box.Context(ctx, ir, or, endpoint.NewRegistry(), dr, service.NewRegistry(), certificate.NewRegistry())
++	// Match the private-destination protection of current Xray freedom.
++	// Resolve names first so a DNS answer cannot expose loopback-only APIs.
++	route := &option.RouteOptions{Rules: []option.Rule{
++		{Type: C.RuleTypeDefault, DefaultOptions: option.DefaultRule{
++			RuleAction: option.RuleAction{Action: C.RuleActionTypeResolve},
++		}},
++		{Type: C.RuleTypeDefault, DefaultOptions: option.DefaultRule{
++			RawDefaultRule: option.RawDefaultRule{IPIsPrivate: true},
++			RuleAction: option.RuleAction{
++				Action:        C.RuleActionTypeReject,
++				RejectOptions: option.RejectActionOptions{Method: C.RuleActionRejectMethodDefault},
++			},
++		}},
++	}}
++	engine, err := box.New(box.Options{Context: ctx, Options: option.Options{Log: &option.LogOptions{Disabled: true}, Route: route}})
++	if err != nil {
++		cancel()
++		return nil, err
++	}
++	c := &Core{Router: engine.Router(), ctx: ctx, cancel: cancel, engine: engine, sessions: make(map[*session]struct{})}
++	if err = engine.Start(); err != nil {
++		cancel()
++		return nil, err
++	}
++	for _, in := range config.Inbounds {
++		cert, err := in.certificate()
++		if err != nil {
++			c.Shutdown()
++			return nil, err
++		}
++		sock, err := net.Listen("tcp", in.address())
++		if err != nil {
++			c.Shutdown()
++			return nil, fmt.Errorf("AnyTLS %s: %w", in.Tag, err)
++		}
++		l := &listener{cfg: in, socket: sock}
++		l.cert.Store(cert)
++		c.listeners = append(c.listeners, l)
++	}
++	if err = c.Sync(users, true); err != nil {
++		c.Shutdown()
++		return nil, err
++	}
++	for _, l := range c.listeners {
++		go c.serve(l)
++	}
++	go c.renew()
++	return c, nil
++}
++
++func (c *Core) renew() {
++	t := time.NewTicker(time.Minute)
++	defer t.Stop()
++	for {
++		select {
++		case <-c.ctx.Done():
++			return
++		case <-t.C:
++			for _, l := range c.listeners {
++				if pair, err := l.cfg.certificate(); err == nil {
++					l.cert.Store(pair)
++				}
++			}
++		}
++	}
++}
++
++func (c *Core) serve(l *listener) {
++	cfg := &tls.Config{MinVersion: tls.VersionTLS12, GetCertificate: func(_ *tls.ClientHelloInfo) (*tls.Certificate, error) {
++		pair := l.cert.Load()
++		if pair == nil || pair.Leaf == nil || !time.Now().Before(pair.Leaf.NotAfter) {
++			return nil, errors.New("AnyTLS TLS certificate unavailable")
++		}
++		return pair, nil
++	}}
++	for {
++		raw, err := l.socket.Accept()
++		if err != nil {
++			if c.ctx.Err() != nil {
++				return
++			}
++			if e, ok := err.(net.Error); ok && e.Temporary() {
++				time.Sleep(time.Second)
++				continue
++			}
++			c.failed.Store(true)
++			return
++		}
++		c.mu.Lock()
++		if c.closed {
++			c.mu.Unlock()
++			raw.Close()
++			continue
++		}
++		s := &session{ln: l, conn: raw, gen: l.active}
++		c.sessions[s] = struct{}{}
++		c.mu.Unlock()
++		go c.handle(s, cfg)
++	}
++}
++
++func (c *Core) handle(s *session, cfg *tls.Config) {
++	defer func() { s.conn.Close(); c.mu.Lock(); delete(c.sessions, s); c.mu.Unlock() }()
++	conn := tls.Server(s.conn, cfg)
++	_ = conn.SetDeadline(time.Now().Add(20 * time.Second))
++	if err := conn.HandshakeContext(c.ctx); err != nil {
++		return
++	}
++	ctx := context.WithValue(c.ctx, sessionKey{}, s)
++	s.gen.handler.NewConnection(ctx, conn, adapter.InboundContext{Source: M.SocksaddrFromNet(s.conn.RemoteAddr())}, nil)
++}
++
++// The outer authenticated session may multiplex many streams. Recheck the
++// generation on every stream and close obsolete sessions during revocation.
++func (c *Core) admit(ctx context.Context, m adapter.InboundContext) ([]*atomic.Int64, []*atomic.Int64, bool) {
++	s, _ := ctx.Value(sessionKey{}).(*session)
++	c.mu.Lock()
++	defer c.mu.Unlock()
++	if s == nil || c.closed || m.User == "" || s.ln.cfg.Tag != m.Inbound ||
++		s.gen.keys[m.User] == "" || s.gen.keys[m.User] != s.ln.active.keys[m.User] {
++		return nil, nil, false
++	}
++	if _, ok := c.sessions[s]; !ok {
++		return nil, nil, false
++	}
++	if s.user == "" {
++		s.user = m.User
++		_ = s.conn.SetDeadline(time.Time{})
++	}
++	up, down := c.meter.forStream(m.User, m.Inbound)
++	return up, down, true
++}
++
++func (c *Core) RouteConnectionEx(ctx context.Context, conn net.Conn, m adapter.InboundContext, closeFn N.CloseHandlerFunc) {
++	up, down, ok := c.admit(ctx, m)
++	if !ok {
++		N.CloseOnHandshakeFailure(conn, closeFn, errors.New("AnyTLS access revoked"))
++		return
++	}
++	c.Router.RouteConnectionEx(ctx, bufio.NewInt64CounterConn(conn, up, down), m, closeFn)
++}
++func (c *Core) RoutePacketConnectionEx(ctx context.Context, conn N.PacketConn, m adapter.InboundContext, closeFn N.CloseHandlerFunc) {
++	up, down, ok := c.admit(ctx, m)
++	if !ok {
++		N.CloseOnHandshakeFailure(conn, closeFn, errors.New("AnyTLS access revoked"))
++		return
++	}
++	c.Router.RoutePacketConnectionEx(ctx, bufio.NewInt64CounterPacketConn(conn, up, nil, down, nil), m, closeFn)
++}
++
++func (c *Core) Sync(users []*common.User, full bool) error {
++	c.mu.Lock()
++	defer c.mu.Unlock()
++	if c.closed {
++		return net.ErrClosed
++	}
++	changes := make(map[*listener]*generation)
++	for _, l := range c.listeners {
++		keys := map[string]string{}
++		if !full && l.active != nil {
++			keys = maps.Clone(l.active.keys)
++		}
++		for _, u := range users {
++			id := u.GetEmail()
++			uuid := u.GetProxies().GetVless().GetId()
++			if id != "" && uuid != "" && slices.Contains(u.GetInbounds(), l.cfg.Tag) {
++				keys[id] = password(id, uuid)
++			} else {
++				delete(keys, id)
++			}
++		}
++		if l.active != nil && maps.Equal(l.active.keys, keys) {
++			continue
++		}
++		options := option.AnyTLSInboundOptions{}
++		for id, pw := range keys {
++			options.Users = append(options.Users, option.AnyTLSUser{Name: id, Password: pw})
++		}
++		built, err := anytls.NewInbound(c.ctx, c, log.NewNOPFactory().Logger(), l.cfg.Tag, options)
++		if err != nil {
++			return err
++		}
++		changes[l] = &generation{handler: built.(*anytls.Inbound), keys: keys}
++	}
++	for l, g := range changes {
++		l.active = g
++	}
++	for s := range c.sessions {
++		if _, ok := changes[s.ln]; ok && (s.user == "" || s.gen.keys[s.user] != s.ln.active.keys[s.user]) {
++			s.conn.Close()
++			delete(c.sessions, s)
++		}
++	}
++	return nil
++}
++
++func (c *Core) Shutdown() {
++	c.mu.Lock()
++	if c.closed {
++		c.mu.Unlock()
++		return
++	}
++	c.closed = true
++	c.cancel()
++	for _, l := range c.listeners {
++		l.socket.Close()
++	}
++	for s := range c.sessions {
++		s.conn.Close()
++	}
++	c.mu.Unlock()
++	c.engine.Close()
++}
+diff --git a/backend/singbox/core_test.go b/backend/singbox/core_test.go
+new file mode 100644
+index 0000000..834f3e4
+--- /dev/null
++++ b/backend/singbox/core_test.go
+@@ -0,0 +1,174 @@
++package singbox
++
++import (
++	"context"
++	"crypto/ecdsa"
++	"crypto/elliptic"
++	"crypto/rand"
++	"crypto/x509"
++	"crypto/x509/pkix"
++	"encoding/json"
++	"encoding/pem"
++	"math/big"
++	"net"
++	"os"
++	"path/filepath"
++	"testing"
++	"time"
++
++	"github.com/pasarguard/node/common"
++	"github.com/sagernet/sing-box/adapter"
++	"github.com/sagernet/sing-box/route/rule"
++	M "github.com/sagernet/sing/common/metadata"
++)
++
++const exampleUUID = "949bb752-d073-45ed-9960-a5e18229f388"
++
++func TestPrivateDestinationRejectedWithoutRestart(t *testing.T) {
++	c, err := New(Config{}, nil)
++	if err != nil {
++		t.Fatal(err)
++	}
++	defer c.Shutdown()
++	for _, dest := range []string{"127.0.0.1:62050", "169.254.169.254:80", "[::1]:62050"} {
++		left, right := net.Pipe()
++		done := make(chan error, 1)
++		c.Router.RouteConnectionEx(context.Background(), left, adapter.InboundContext{
++			Inbound: "a", InboundType: "anytls", Destination: M.ParseSocksaddr(dest),
++		}, func(err error) { done <- err })
++		select {
++		case e := <-done:
++			if !rule.IsRejected(e) {
++				t.Fatalf("%s was not rejected: %v", dest, e)
++			}
++		case <-time.After(2 * time.Second):
++			t.Fatal("private route was not rejected")
++		}
++		right.Close()
++	}
++}
++
++func sample(t *testing.T) Inbound {
++	t.Helper()
++	dir := t.TempDir()
++	key, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
++	if err != nil {
++		t.Fatal(err)
++	}
++	tmpl := &x509.Certificate{SerialNumber: big.NewInt(32), Subject: pkix.Name{CommonName: "test.example.org"}, DNSNames: []string{"test.example.org"}, NotBefore: time.Now().Add(-time.Hour), NotAfter: time.Now().Add(time.Hour)}
++	der, err := x509.CreateCertificate(rand.Reader, tmpl, tmpl, &key.PublicKey, key)
++	if err != nil {
++		t.Fatal(err)
++	}
++	priv, err := x509.MarshalPKCS8PrivateKey(key)
++	if err != nil {
++		t.Fatal(err)
++	}
++	in := Inbound{Tag: "a", Type: "anytls", Listen: "127.0.0.1", ServerName: "test.example.org", Cert: filepath.Join(dir, "cert.pem"), Key: filepath.Join(dir, "key.pem"), Port: 33443}
++	for f, p := range map[string]*pem.Block{in.Cert: {Type: "CERTIFICATE", Bytes: der}, in.Key: {Type: "PRIVATE KEY", Bytes: priv}} {
++		if err := os.WriteFile(f, pem.EncodeToMemory(p), 0600); err != nil {
++			t.Fatal(err)
++		}
++	}
++	return in
++}
++func TestCertificateAndConflict(t *testing.T) {
++	in := sample(t)
++	raw := func(port any) string {
++		b, _ := json.Marshal(map[string]any{"singBox": Config{[]Inbound{in}}, "inbounds": []map[string]any{{"tag": "x", "port": port}}})
++		return string(b)
++	}
++	if _, err := Parse(raw(80), nil); err != nil {
++		t.Fatal(err)
++	}
++	for _, p := range []any{33443, "33442-33444", "80,33443"} {
++		if _, err := Parse(raw(p), nil); err == nil {
++			t.Fatal("port conflict accepted")
++		}
++	}
++	if _, err := Parse(raw(80), []string{"a"}); err == nil {
++		t.Fatal("excluded tag accepted")
++	}
++	in.ServerName = "other.example.org"
++	if _, err := Parse(raw(80), nil); err == nil {
++		t.Fatal("invalid certificate accepted")
++	}
++	in.ServerName = "test.example.org"
++	in.Key = in.Cert
++	if _, err := Parse(raw(80), nil); err == nil {
++		t.Fatal("invalid key accepted")
++	}
++}
++func TestLifecycle(t *testing.T) {
++	if password("17", exampleUUID) != "MuHeakdXrIRpzJGz6zQPU6yuxlggZvLlmDpp6m_Ncdk" {
++		t.Fatal("credential mismatch")
++	}
++	u := func(id string) *common.User {
++		return &common.User{Email: id, Proxies: &common.Proxy{Vless: &common.Vless{Id: exampleUUID}}, Inbounds: []string{"a"}}
++	}
++	in := sample(t)
++	in.Port = 0
++	c, err := New(Config{[]Inbound{in}}, []*common.User{u("17"), u("18")})
++	if err != nil {
++		t.Fatal(err)
++	}
++	defer c.Shutdown()
++	l := c.listeners[0]
++	if len(l.active.keys) != 2 {
++		t.Fatal("missing users")
++	}
++	in.Port = uint16(l.socket.Addr().(*net.TCPAddr).Port)
++	if other, err := New(Config{[]Inbound{in}}, nil); err == nil {
++		other.Shutdown()
++		t.Fatal("allowed occupied port")
++	}
++	a, b := net.Pipe()
++	defer b.Close()
++	s := &session{ln: l, conn: a, user: "17", gen: l.active}
++	c.mu.Lock()
++	c.sessions[s] = struct{}{}
++	c.mu.Unlock()
++	if err := c.Sync([]*common.User{{Email: "17"}}, false); err != nil {
++		t.Fatal(err)
++	}
++	if l.active.keys["17"] != "" || l.active.keys["18"] == "" {
++		t.Fatal("delta touched other user")
++	}
++	if _, err := b.Write([]byte("x")); err == nil {
++		t.Fatal("revocation left a stream open")
++	}
++	if err := c.Sync([]*common.User{u("17")}, true); err != nil {
++		t.Fatal(err)
++	}
++	if l.active.keys["17"] == "" || l.active.keys["18"] != "" {
++		t.Fatal("full sync left stale users")
++	}
++}
++func TestAccounting(t *testing.T) {
++	var m counters
++	up, down := m.forStream("17", "a")
++	for _, v := range up {
++		v.Add(11)
++	}
++	for _, v := range down {
++		v.Add(23)
++	}
++	other, _ := m.forStream("18", "a")
++	other[0].Add(4)
++	r := &common.StatResponse{Stats: []*common.Stat{{Name: "17", Link: "traffic", Type: "uplink", Value: 9}}}
++	q := &common.StatRequest{Type: common.StatType_UserStat, Name: "17", Reset_: true}
++	m.merge(q, r)
++	if len(r.Stats) != 2 || r.Stats[0].Value != 20 || r.Stats[1].Value != 23 {
++		t.Fatal(r)
++	}
++	r = &common.StatResponse{}
++	m.merge(q, r)
++	if len(r.Stats) != 0 {
++		t.Fatal("double charged")
++	}
++	q.Type = common.StatType_UsersStat
++	m.merge(q, r)
++	if len(r.Stats) != 1 || r.Stats[0].Name != "18" || r.Stats[0].Value != 4 {
++		t.Fatal("reset crossed user boundary")
++	}
++}
+diff --git a/backend/singbox/parallel.go b/backend/singbox/parallel.go
+new file mode 100644
+index 0000000..675163f
+--- /dev/null
++++ b/backend/singbox/parallel.go
+@@ -0,0 +1,51 @@
++package singbox
++
++import (
++	"context"
++	"errors"
++	"sync"
++
++	"github.com/pasarguard/node/backend/xray"
++	"github.com/pasarguard/node/common"
++)
++
++// Embed Xray to preserve its routing, logs, health and latency APIs.
++type Parallel struct {
++	*xray.Xray
++	Box    *Core
++	syncMu sync.Mutex
++}
++
++func (p *Parallel) Started() bool { return !p.Box.failed.Load() && p.Xray.Started() }
++func (p *Parallel) Shutdown()     { p.Box.Shutdown(); p.Xray.Shutdown() }
++func (p *Parallel) GetStats(ctx context.Context, r *common.StatRequest) (*common.StatResponse, error) {
++	result, err := p.Xray.GetStats(ctx, r)
++	if err != nil {
++		return nil, err
++	}
++	p.Box.meter.merge(r, result)
++	return result, nil
++}
++
++// Apply revocations even when the Xray API is temporarily down. Failed
++// requests propagate to the panel so its existing reconciliation retries.
++func (p *Parallel) update(ctx context.Context, users []*common.User, full bool, apply func() error) error {
++	p.syncMu.Lock()
++	defer p.syncMu.Unlock()
++	if err := ctx.Err(); err != nil {
++		return err
++	}
++	return errors.Join(p.Box.Sync(users, full), apply())
++}
++func (p *Parallel) SyncUser(ctx context.Context, u *common.User) error {
++	return p.update(ctx, []*common.User{u}, false, func() error { return p.Xray.SyncUser(ctx, u) })
++}
++func (p *Parallel) SyncUsers(ctx context.Context, users []*common.User) error {
++	return p.update(ctx, users, true, func() error { return p.Xray.SyncUsers(ctx, users) })
++}
++func (p *Parallel) UpdateUsers(ctx context.Context, users []*common.User) error {
++	return p.update(ctx, users, false, func() error { return p.Xray.UpdateUsers(ctx, users) })
++}
++func (p *Parallel) UpdateUsersAndRestart(ctx context.Context, users []*common.User) error {
++	return p.update(ctx, users, false, func() error { return p.Xray.UpdateUsersAndRestart(ctx, users) })
++}
+diff --git a/backend/singbox/stats.go b/backend/singbox/stats.go
+new file mode 100644
+index 0000000..be39452
+--- /dev/null
++++ b/backend/singbox/stats.go
+@@ -0,0 +1,86 @@
++package singbox
++
++import (
++	"github.com/pasarguard/node/common"
++	"sync"
++	"sync/atomic"
++)
++
++type counterKey struct{ kind, name string }
++type pair struct{ up, down atomic.Int64 }
++type counters struct {
++	mu     sync.Mutex
++	values map[counterKey]*pair
++}
++
++func (m *counters) forStream(user, tag string) (up, down []*atomic.Int64) {
++	m.mu.Lock()
++	defer m.mu.Unlock()
++	if m.values == nil {
++		m.values = make(map[counterKey]*pair)
++	}
++	for _, k := range []counterKey{{"user", user}, {"inbound", tag}, {"outbound", "sing-box-direct"}} {
++		p := m.values[k]
++		if p == nil {
++			p = &pair{}
++			m.values[k] = p
++		}
++		up = append(up, &p.up)
++		down = append(down, &p.down)
++	}
++	return
++}
++
++// Merge equal labels before returning traffic to PasarGuard. The existing
++// worker uses the same reset semantics for Xray and sing-box.
++func (m *counters) merge(req *common.StatRequest, result *common.StatResponse) {
++	var kind string
++	var single bool
++	switch req.GetType() {
++	case common.StatType_UserStat:
++		single = true
++		fallthrough
++	case common.StatType_UsersStat:
++		kind = "user"
++	case common.StatType_Inbound:
++		single = true
++		fallthrough
++	case common.StatType_Inbounds:
++		kind = "inbound"
++	case common.StatType_Outbound:
++		single = true
++		fallthrough
++	case common.StatType_Outbounds:
++		kind = "outbound"
++	default:
++		return
++	}
++	index := make(map[[2]string]*common.Stat)
++	for _, s := range result.Stats {
++		if s.Link == "traffic" {
++			index[[2]string{s.Name, s.Type}] = s
++		}
++	}
++	m.mu.Lock()
++	defer m.mu.Unlock()
++	for k, p := range m.values {
++		if k.kind != kind || (single && req.GetName() != k.name) {
++			continue
++		}
++		for i, counter := range []*atomic.Int64{&p.up, &p.down} {
++			value := counter.Load()
++			if req.GetReset_() {
++				value = counter.Swap(0)
++			}
++			if value == 0 {
++				continue
++			}
++			dir := [2]string{"uplink", "downlink"}[i]
++			if prev := index[[2]string{k.name, dir}]; prev != nil {
++				prev.Value += value
++				continue
++			}
++			result.Stats = append(result.Stats, &common.Stat{Name: k.name, Type: dir, Link: "traffic", Value: value})
++		}
++	}
++}
+diff --git a/controller/controller.go b/controller/controller.go
+index f3a0eef..0f0a14b 100644
+--- a/controller/controller.go
++++ b/controller/controller.go
+@@ -1,10 +1,13 @@
+ package controller
+ 
+ import (
++	"bytes"
+ 	"context"
++	"encoding/json"
+ 	"errors"
+ 	"fmt"
+ 	"log"
++	"strings"
+ 	"sync"
+ 	"time"
+ 
+@@ -12,6 +15,7 @@ import (
+ 	"google.golang.org/protobuf/proto"
+ 
+ 	"github.com/pasarguard/node/backend"
++	"github.com/pasarguard/node/backend/singbox"
+ 	"github.com/pasarguard/node/backend/wireguard"
+ 	"github.com/pasarguard/node/backend/xray"
+ 	"github.com/pasarguard/node/common"
+@@ -177,6 +181,11 @@ func sameBackendConfig(active, incoming *common.Backend) bool {
+ func (c *Controller) StartOrAttach(ctx context.Context, data *common.Backend) error {
+ 	ctx, cancel := c.detachStart(ctx)
+ 	defer cancel()
++	if data.GetType() == common.BackendType_XRAY && strings.Contains(data.GetConfig(), `"singBox"`) {
++		if _, err := singbox.Parse(data.GetConfig(), data.GetExcludeInbounds()); err != nil {
++			return err
++		}
++	}
+ 
+ 	back := c.Backend()
+ 	if back != nil && back.Started() {
+@@ -237,6 +246,14 @@ func backendHealthy(ctx context.Context, back backend.Backend) error {
+ // applyConfigLive asks a running backend to take a changed config without a
+ // restart. It reports false when the backend has to be restarted instead.
+ func applyConfigLive(ctx context.Context, back backend.Backend, active, incoming *common.Backend) bool {
++	if active != nil && (strings.Contains(active.GetConfig(), `"singBox"`) || strings.Contains(incoming.GetConfig(), `"singBox"`)) {
++		var before, after struct {
++			Box json.RawMessage `json:"singBox"`
++		}
++		if json.Unmarshal([]byte(active.GetConfig()), &before) != nil || json.Unmarshal([]byte(incoming.GetConfig()), &after) != nil || !bytes.Equal(before.Box, after.Box) {
++			return false
++		}
++	}
+ 	live, ok := back.(backend.LiveConfigApplier)
+ 	if !ok || active == nil || active.GetType() != incoming.GetType() {
+ 		return false
+@@ -283,6 +300,10 @@ func (c *Controller) StartBackend(ctx context.Context, backend *common.Backend)
+ 
+ 	switch backend.GetType() {
+ 	case common.BackendType_XRAY:
++		sb, err := singbox.Parse(backend.GetConfig(), backend.GetExcludeInbounds())
++		if err != nil {
++			return err
++		}
+ 		config, err := xray.NewConfig(backend.GetConfig(), backend.GetExcludeInbounds())
+ 		if err != nil {
+ 			return err
+@@ -299,7 +320,16 @@ func (c *Controller) StartBackend(ctx context.Context, backend *common.Backend)
+ 		if err != nil {
+ 			return err
+ 		}
+-		c.backend = newBackend
++		if len(sb.Inbounds) > 0 {
++			parallel, err := singbox.New(sb, backend.GetUsers())
++			if err != nil {
++				newBackend.Shutdown()
++				return err
++			}
++			c.backend = &singbox.Parallel{Xray: newBackend, Box: parallel}
++		} else {
++			c.backend = newBackend
++		}
+ 
+ 	case common.BackendType_WIREGUARD:
+ 		config, err := wireguard.NewConfig(backend.GetConfig())
+diff --git a/go.mod b/go.mod
+index 1b15dbc..e9aeea4 100644
+--- a/go.mod
++++ b/go.mod
+@@ -7,6 +7,8 @@ require (
+ 	github.com/google/uuid v1.6.0
+ 	github.com/grpc-ecosystem/go-grpc-middleware v1.4.0
+ 	github.com/joho/godotenv v1.5.1
++	github.com/sagernet/sing v0.9.7-0.20261023115459-5dc452e537bf
++	github.com/sagernet/sing-box v1.14.4
+ 	github.com/shirou/gopsutil/v4 v4.26.10
+ 	github.com/vishvananda/netlink v1.3.1
+ 	github.com/xtls/xray-core v1.260327.1-0.20261021115930-1b1647cd9ddf
+@@ -18,19 +20,30 @@ require (
+ 
+ require (
+ 	github.com/andybalholm/brotli v1.2.7 // indirect
++	github.com/anytls/sing-anytls v0.0.11 // indirect
+ 	github.com/apernet/quic-go v0.61.1-0.20260806010916-184d081eef3e // indirect
++	github.com/database64128/netx-go v0.1.1 // indirect
++	github.com/database64128/tfo-go/v2 v2.3.2 // indirect
+ 	github.com/ebitengine/purego v0.11.2 // indirect
++	github.com/florianl/go-nfqueue/v2 v2.1.0 // indirect
++	github.com/fsnotify/fsnotify v1.9.0 // indirect
+ 	github.com/go-ole/go-ole v1.3.0 // indirect
++	github.com/godbus/dbus/v5 v5.2.2 // indirect
++	github.com/gofrs/uuid/v5 v5.5.1 // indirect
++	github.com/google/btree v1.1.3 // indirect
+ 	github.com/google/go-cmp v0.7.0 // indirect
+ 	github.com/gorilla/websocket v1.5.3 // indirect
++	github.com/hashicorp/yamux v0.1.2 // indirect
+ 	github.com/huin/goupnp v1.3.0 // indirect
+ 	github.com/jackpal/go-nat-pmp v1.1.0 // indirect
++	github.com/jsimonetti/rtnetlink v1.4.1 // indirect
+ 	github.com/juju/ratelimit v1.0.2 // indirect
+ 	github.com/klauspost/compress v1.20.3 // indirect
+ 	github.com/klauspost/cpuid/v2 v2.4.2 // indirect
+ 	github.com/koron/go-ssdp v0.9.1 // indirect
+ 	github.com/libp2p/go-nat v1.0.1-0.20250821073202-01afc089f138 // indirect
+ 	github.com/libp2p/go-netroute v0.4.0 // indirect
++	github.com/logrusorgru/aurora v2.0.3+incompatible // indirect
+ 	github.com/lufia/plan9stats v0.0.0-20261101121723-be84dd9509a0 // indirect
+ 	github.com/mdlayher/genetlink v1.4.0 // indirect
+ 	github.com/mdlayher/netlink v1.11.2 // indirect
+@@ -47,6 +60,15 @@ require (
+ 	github.com/refraction-networking/utls v1.8.3-0.20260301010127-aa6edf4b11af // indirect
+ 	github.com/robfig/cron/v3 v3.0.1 // indirect
+ 	github.com/rogpeppe/go-internal v1.14.1 // indirect
++	github.com/sagernet/bbolt v0.0.0-20260915102804-500ee1e84832 // indirect
++	github.com/sagernet/fswatch v0.1.2 // indirect
++	github.com/sagernet/netlink v0.0.0-20260814022025-64455d367bbf // indirect
++	github.com/sagernet/nftables v0.3.0-mod.4 // indirect
++	github.com/sagernet/sing-mux v0.3.10-0.20260929204512-caf09fe32475 // indirect
++	github.com/sagernet/sing-snell v0.0.0-20260904135315-bc5a12ac736f // indirect
++	github.com/sagernet/sing-tun v0.9.7-0.20261023115432-040db71fcd33 // indirect
++	github.com/sagernet/sing-vmess v0.2.9-0.20261019223527-a0c58542bd9d // indirect
++	github.com/sagernet/smux v1.5.50-sing-box-mod.1 // indirect
+ 	github.com/tklauser/go-sysconf v0.4.0 // indirect
+ 	github.com/tklauser/numcpus v0.12.0 // indirect
+ 	github.com/vishvananda/netns v0.0.5 // indirect
+@@ -54,10 +76,13 @@ require (
+ 	github.com/xtls/reality v0.0.0-20261014101318-83f621788ca8 // indirect
+ 	github.com/yuin/gopher-lua v1.1.2 // indirect
+ 	github.com/yusufpapurcu/wmi v1.2.4 // indirect
++	go.uber.org/multierr v1.11.0 // indirect
++	go.uber.org/zap v1.27.1 // indirect
+ 	go4.org/netipx v0.0.0-20260823151212-3075585bcbeb // indirect
+ 	golang.org/x/crypto v0.58.0 // indirect
+ 	golang.org/x/crypto/x509roots/fallback v0.0.0-20261103070834-3d426ad4de97 // indirect
+ 	golang.org/x/exp v0.0.0-20261014143641-f0251eb4aa3e // indirect
++	golang.org/x/mod v0.42.0 // indirect
+ 	golang.org/x/net v0.62.0 // indirect
+ 	golang.org/x/sync v0.24.0 // indirect
+ 	golang.org/x/text v0.43.0 // indirect
+diff --git a/go.sum b/go.sum
+index 3b12374..645e89c 100644
+--- a/go.sum
++++ b/go.sum
+@@ -2,6 +2,8 @@ cloud.google.com/go v0.26.0/go.mod h1:aQUYkXzVsufM+DwF1aE+0xfcU+56JwCaLick0ClmMT
+ github.com/BurntSushi/toml v0.3.1/go.mod h1:xHWCNGjB5oqiDr8zfno3MHue2Ht5sIBksp03qcyfWMU=
+ github.com/andybalholm/brotli v1.2.7 h1:UgafRPGMam5ySHfRkhthMqOFA6IFoeF3D7mWIDLjG5A=
+ github.com/andybalholm/brotli v1.2.7/go.mod h1:rzTDkvFWvIrjDXZHkuS16NPggd91W3kUSvPlQ1pLaKY=
++github.com/anytls/sing-anytls v0.0.11 h1:w8e9Uj1oP3m4zxkyZDewPk0EcQbvVxb7Nn+rapEx4fc=
++github.com/anytls/sing-anytls v0.0.11/go.mod h1:7rjN6IukwysmdusYsrV51Fgu1uW6vsrdd6ctjnEAln8=
+ github.com/apernet/quic-go v0.61.1-0.20260806010916-184d081eef3e h1:5mgtR5gwIgBKMiGI1QdXldZZ+SNor06Nbu1wCBulQBg=
+ github.com/apernet/quic-go v0.61.1-0.20260806010916-184d081eef3e/go.mod h1:x7qxEvX6MCVtDuBKHj3E+88+BtrbEMuAL5qGUKItjW8=
+ github.com/benbjohnson/clock v1.1.0/go.mod h1:J11/hYXuz8f4ySSvYwY0FKfm+ezbsZBKZxNJlLklBHA=
+@@ -11,6 +13,10 @@ github.com/chzyer/readline v0.0.0-20180603132655-2972be24d48e/go.mod h1:nSuG5e5P
+ github.com/chzyer/test v0.0.0-20180213035817-a1ea475d72b1/go.mod h1:Q3SI9o4m/ZMnBNeIyt5eFwwo7qiLfzFZmjNmxjkiQlU=
+ github.com/client9/misspell v0.3.4/go.mod h1:qj6jICC3Q7zFZvVWo7KLAzC3yx5G7kyvSDkc90ppPyw=
+ github.com/cncf/udpa/go v0.0.0-20191209042840-269d4d468f6f/go.mod h1:M8M6+tZqaGXZJjfX53e64911xZQV5JYwmTeXPW+k8Sc=
++github.com/database64128/netx-go v0.1.1 h1:dT5LG7Gs7zFZBthFBbzWE6K8wAHjSNAaK7wCYZT7NzM=
++github.com/database64128/netx-go v0.1.1/go.mod h1:LNlYVipaYkQArRFDNNJ02VkNV+My9A5XR/IGS7sIBQc=
++github.com/database64128/tfo-go/v2 v2.3.2 h1:UhZMKiMq3swZGUiETkLBDzQnZBPSAeBMClpJGlnJ5Fw=
++github.com/database64128/tfo-go/v2 v2.3.2/go.mod h1:GC3uB5oa4beGpCUbRb2ZOWP73bJJFmMyAVgQSO7r724=
+ github.com/davecgh/go-spew v1.1.0/go.mod h1:J7Y8YcW2NihsgmVo/mv3lAwl/skON4iLHjSsI+c5H38=
+ github.com/davecgh/go-spew v1.1.1/go.mod h1:J7Y8YcW2NihsgmVo/mv3lAwl/skON4iLHjSsI+c5H38=
+ github.com/ebitengine/purego v0.11.2 h1:WWiTx8rD8zYdOwSj8O/NiNbsOvSAgJMTlyV1XlbUSeU=
+@@ -19,6 +25,10 @@ github.com/envoyproxy/go-control-plane v0.9.0/go.mod h1:YTl/9mNaCwkRvm6d1a2C3ymF
+ github.com/envoyproxy/go-control-plane v0.9.1-0.20191026205805-5f8ba28d4473/go.mod h1:YTl/9mNaCwkRvm6d1a2C3ymFceY/DCBVvsKhRF0iEA4=
+ github.com/envoyproxy/go-control-plane v0.9.4/go.mod h1:6rpuAdCZL397s3pYoYcLgu1mIlRU8Am5FuJP05cCM98=
+ github.com/envoyproxy/protoc-gen-validate v0.1.0/go.mod h1:iSmxcyjqTsJpI2R4NaDN7+kN2VEUnK/pcBlmesArF7c=
++github.com/florianl/go-nfqueue/v2 v2.1.0 h1:Fywt30TY/evxyDySpXjxQ1jsRW7nQbLpOhELqpr4068=
++github.com/florianl/go-nfqueue/v2 v2.1.0/go.mod h1:8PKUM5rYoVFO5IZV1bifx4/b0jHAglKkHXr9PRwzi4Y=
++github.com/fsnotify/fsnotify v1.9.0 h1:2Ml+OJNzbYCTzsxtv8vKSFD9PbJjmhYF14k/jKC7S9k=
++github.com/fsnotify/fsnotify v1.9.0/go.mod h1:8jBTzvmWwFyi3Pb8djgCCO5IBqzKJ/Jwo8TRcHyHii0=
+ github.com/ghodss/yaml v1.0.1-0.20220118164431-d8423dcdf344 h1:Arcl6UOIS/kgO2nW3A65HN+7CMjSDP/gofXL4CZt1V4=
+ github.com/ghodss/yaml v1.0.1-0.20220118164431-d8423dcdf344/go.mod h1:GIjDIg/heH5DOkXY3YJ/wNhfHsQHoXGjl8G8amsYQ1I=
+ github.com/go-chi/chi/v5 v5.5.0 h1:xdKQ1dJmVJsmgahrXSKhUx8NyVPzpwdlyrrQFpMPJgg=
+@@ -29,6 +39,10 @@ github.com/go-ole/go-ole v1.2.6/go.mod h1:pprOEPIfldk/42T2oK7lQ4v4JSDwmV0As9GaiU
+ github.com/go-ole/go-ole v1.3.0 h1:Dt6ye7+vXGIKZ7Xtk4s6/xVdGDQynvom7xCFEdWr6uE=
+ github.com/go-ole/go-ole v1.3.0/go.mod h1:5LS6F96DhAwUc7C+1HLexzMXY1xGRSryjyPPKW6zv78=
+ github.com/go-stack/stack v1.8.0/go.mod h1:v0f6uXyyMGvRgIKkXu+yp6POWl0qKG85gN/melR3HDY=
++github.com/godbus/dbus/v5 v5.2.2 h1:TUR3TgtSVDmjiXOgAAyaZbYmIeP3DPkld3jgKGV8mXQ=
++github.com/godbus/dbus/v5 v5.2.2/go.mod h1:3AAv2+hPq5rdnr5txxxRwiGjPXamgoIHgz9FPBfOp3c=
++github.com/gofrs/uuid/v5 v5.5.1 h1:z1Ce19/JwNidXpy3tOQc3241lnJLKdKyq/xlNvlD4Ng=
++github.com/gofrs/uuid/v5 v5.5.1/go.mod h1:bbAA98EoIlxyRHIVg6ektCSsZ5n8mSbwgEhvhMYlZgg=
+ github.com/gogo/protobuf v1.3.2/go.mod h1:P1XiOD3dCwIKUDQYPy72D8LYyHL2YPYrpS2s69NZV8Q=
+ github.com/golang/glog v0.0.0-20160126235308-23def4e6c14b/go.mod h1:SBH7ygxi8pfUlaOkMMuAQtPIUF8ecWP5IEl/CR7VP2Q=
+ github.com/golang/mock v1.1.1/go.mod h1:oTYuIxOrZwtPieC+H1uAHpcLFnEyAGVDL/k47Jfbm0A=
+@@ -41,6 +55,8 @@ github.com/golang/protobuf v1.5.4 h1:i7eJL8qZTpSEXOPTxNKhASYpMn+8e5Q6AdndVa1dWek
+ github.com/golang/protobuf v1.5.4/go.mod h1:lnTiLA8Wa4RWRcIUkrtSVa5nRhsEGBg48fD6rSs7xps=
+ github.com/google/btree v1.1.2 h1:xf4v41cLI2Z6FxbKm+8Bu+m8ifhj15JuZ9sa0jZCMUU=
+ github.com/google/btree v1.1.2/go.mod h1:qOPhT0dTNdNzV6Z/lhRX0YXUafgPLFUh+gZMl761Gm4=
++github.com/google/btree v1.1.3 h1:CVpQJjYgC4VbzxeGVHfvZrv1ctoYCAI8vbl07Fcxlyg=
++github.com/google/btree v1.1.3/go.mod h1:qOPhT0dTNdNzV6Z/lhRX0YXUafgPLFUh+gZMl761Gm4=
+ github.com/google/go-cmp v0.2.0/go.mod h1:oXzfMopK8JAjlY9xF4vHSVASa0yLyX7SntLO5aqRK0M=
+ github.com/google/go-cmp v0.7.0 h1:wk8382ETsv4JYUZwIsn6YpYiWiBsYLSJiTsyBybVuN8=
+ github.com/google/go-cmp v0.7.0/go.mod h1:pXiqmnSA92OHEEa9HXL2W4E7lf9JzCmGVUdgjX3N/iU=
+@@ -50,12 +66,16 @@ github.com/gorilla/websocket v1.5.3 h1:saDtZ6Pbx/0u+bgYQ3q96pZgCzfhKXGPqt7kZ72aN
+ github.com/gorilla/websocket v1.5.3/go.mod h1:YR8l580nyteQvAITg2hZ9XVh4b55+EU/adAjf1fMHhE=
+ github.com/grpc-ecosystem/go-grpc-middleware v1.4.0 h1:UH//fgunKIs4JdUbpDl1VZCDaL56wXCB/5+wF6uHfaI=
+ github.com/grpc-ecosystem/go-grpc-middleware v1.4.0/go.mod h1:g5qyo/la0ALbONm6Vbp88Yd8NsDy6rZz+RcrMPxvld8=
++github.com/hashicorp/yamux v0.1.2 h1:XtB8kyFOyHXYVFnwT5C3+Bdo8gArse7j2AQ0DA0Uey8=
++github.com/hashicorp/yamux v0.1.2/go.mod h1:C+zze2n6e/7wshOZep2A70/aQU6QBRWJO/G6FT1wIns=
+ github.com/huin/goupnp v1.3.0 h1:UvLUlWDNpoUdYzb2TCn+MuTWtcjXKSza2n6CBdQ0xXc=
+ github.com/huin/goupnp v1.3.0/go.mod h1:gnGPsThkYa7bFi/KWmEysQRf48l2dvR5bxr2OFckNX8=
+ github.com/jackpal/go-nat-pmp v1.1.0 h1:UInMLPV1VQdP860ggNiz0YxGvJH/bWzxL099y+1EdCs=
+ github.com/jackpal/go-nat-pmp v1.1.0/go.mod h1:m9o4DK1wHA4h2pPpErD5vwzWLf91tJcfNQ3QyUIbh5A=
+ github.com/joho/godotenv v1.5.1 h1:7eLL/+HRGLY0ldzfGMeQkb7vMd0as4CfYvUVzLqw0N0=
+ github.com/joho/godotenv v1.5.1/go.mod h1:f4LDr5Voq0i2e/R5DDNOoa2zzDfwtkZa6DnEwAbqwq4=
++github.com/jsimonetti/rtnetlink v1.4.1 h1:JfD4jthWBqZMEffc5RjgmlzpYttAVw1sdnmiNaPO3hE=
++github.com/jsimonetti/rtnetlink v1.4.1/go.mod h1:xJjT7t59UIZ62GLZbv6PLLo8VFrostJMPBAheR6OM8w=
+ github.com/juju/ratelimit v1.0.2 h1:sRxmtRiajbvrcLQT7S+JbqU0ntsb9W2yhSdNN8tWfaI=
+ github.com/juju/ratelimit v1.0.2/go.mod h1:qapgC/Gy+xNh9UxzV13HGGl/6UXNN+ct+vwSgWNm/qk=
+ github.com/kisielk/errcheck v1.5.0/go.mod h1:pFxgyoBC7bSaBwPgfKdkLd5X25qrDl4LWUI2bnpBCr8=
+@@ -77,6 +97,8 @@ github.com/libp2p/go-nat v1.0.1-0.20250821073202-01afc089f138 h1:YohuNPT/1k3VcTh
+ github.com/libp2p/go-nat v1.0.1-0.20250821073202-01afc089f138/go.mod h1:TXQg5tfSy+bUjnhT5728j5j/MBj7keIYqqZ1+8k/ui8=
+ github.com/libp2p/go-netroute v0.4.0 h1:sZZx9hyANYUx9PZyqcgE/E1GUG3iEtTZHUEvdtXT7/Q=
+ github.com/libp2p/go-netroute v0.4.0/go.mod h1:Nkd5ShYgSMS5MUKy/MU2T57xFoOKvvLR92Lic48LEyA=
++github.com/logrusorgru/aurora v2.0.3+incompatible h1:tOpm7WcpBTn4fjmVfgpQq0EfczGlG91VSDkswnjF5A8=
++github.com/logrusorgru/aurora v2.0.3+incompatible/go.mod h1:7rIyQOR62GCctdiQpZ/zOJlFyk6y+94wXzv6RNZgaR4=
+ github.com/lufia/plan9stats v0.0.0-20261101121723-be84dd9509a0 h1:bGmNmV0W+HWMJyDOXmbY2InjV33LK59X9ClO7AU/8e8=
+ github.com/lufia/plan9stats v0.0.0-20261101121723-be84dd9509a0/go.mod h1:autxFIvghDt3jPTLoqZ9OZ7s9qTGNAWmYCjVFWPX/zg=
+ github.com/mdlayher/genetlink v1.4.0 h1:f/Xs7Y2T+GyX9b3dbiUhnLE9InGs5F9RxJ2JwBMl71o=
+@@ -119,6 +141,28 @@ github.com/robfig/cron/v3 v3.0.1 h1:WdRxkvbJztn8LMz/QEvLN5sBU+xKpSqwwUO1Pjr4qDs=
+ github.com/robfig/cron/v3 v3.0.1/go.mod h1:eQICP3HwyT7UooqI/z+Ov+PtYAWygg1TEWWzGIFLtro=
+ github.com/rogpeppe/go-internal v1.14.1 h1:UQB4HGPB6osV0SQTLymcB4TgvyWu6ZyliaW0tI/otEQ=
+ github.com/rogpeppe/go-internal v1.14.1/go.mod h1:MaRKkUm5W0goXpeCfT7UZI6fk/L7L7so1lCWt35ZSgc=
++github.com/sagernet/bbolt v0.0.0-20260915102804-500ee1e84832 h1:KDXMGbzqLmDdKcld0T3wuMuqf1iezZq+DemgtZ/vhtQ=
++github.com/sagernet/bbolt v0.0.0-20260915102804-500ee1e84832/go.mod h1:7/qFPFH5fqK5XQeY8EA1Qpaly08Av77p38Zt50ieQww=
++github.com/sagernet/fswatch v0.1.2 h1:/TT7k4mkce1qFPxamLO842WjqBgbTBiXP2mlUjp9PFk=
++github.com/sagernet/fswatch v0.1.2/go.mod h1:5BpGmpUQVd3Mc5r313HRpvADHRg3/rKn5QbwFteB880=
++github.com/sagernet/netlink v0.0.0-20260814022025-64455d367bbf h1:b/3rm+KvxzuYRcnMdLq/hmcqX6/2B8k24l6SDHL2Piw=
++github.com/sagernet/netlink v0.0.0-20260814022025-64455d367bbf/go.mod h1:xLnfdiJbSp8rNqYEdIW/6eDO4mVoogml14Bh2hSiFpM=
++github.com/sagernet/nftables v0.3.0-mod.4 h1:vnOtcDYeSXv2e5RoRuGH0lrpttQFJ8iC4ICS2nhlDSo=
++github.com/sagernet/nftables v0.3.0-mod.4/go.mod h1:8kslHG4VvYNihcco+i6uxIX7qbT8A56T0y5q7U44ZaQ=
++github.com/sagernet/sing v0.9.7-0.20261023115459-5dc452e537bf h1:qWlGERjsI0F1I9e1W5Z/ARk/9KEN7xIas6e2QHEypUM=
++github.com/sagernet/sing v0.9.7-0.20261023115459-5dc452e537bf/go.mod h1:K3Owt3xPhHugvlnlPPxZJ/exXdaJfEPOTNorGk4AXjo=
++github.com/sagernet/sing-box v1.14.4 h1:KV6J8v1zMUu7BZA93nD9HGMmQnNC46VTuYaKEHkP+gA=
++github.com/sagernet/sing-box v1.14.4/go.mod h1:hez15ThcG5PcR3tmuHZYDH46LTO9WGj53UzrCQ39744=
++github.com/sagernet/sing-mux v0.3.10-0.20260929204512-caf09fe32475 h1:aG0DqHEOjax7DyfE1GTAXZotOg3QGVCz3/8rCSua2kg=
++github.com/sagernet/sing-mux v0.3.10-0.20260929204512-caf09fe32475/go.mod h1:jricpwCOndDsTEM1TM3piJvhL/2Mm7OhLkm+JadJJ1Q=
++github.com/sagernet/sing-snell v0.0.0-20260904135315-bc5a12ac736f h1:tbTCI+iis5sTmua7a6Q7vebcSRURok/LGgnEafnQAsc=
++github.com/sagernet/sing-snell v0.0.0-20260904135315-bc5a12ac736f/go.mod h1:et8Lws4f5QbOrY65DmjevHGup3mijJkhswkto6cwciM=
++github.com/sagernet/sing-tun v0.9.7-0.20261023115432-040db71fcd33 h1:0+op+qbxh/M/JsqIG8tkEwPM+5pZtBeicf1ciMxp4OI=
++github.com/sagernet/sing-tun v0.9.7-0.20261023115432-040db71fcd33/go.mod h1:3EgPst7agntRO7D6GOsiZ1l9FoqdLeuWmKT5TnWkmf0=
++github.com/sagernet/sing-vmess v0.2.9-0.20261019223527-a0c58542bd9d h1:K93710Sq6/TFl3GVs+NclQ3I+KPXFLluSsUFC0Sm0N8=
++github.com/sagernet/sing-vmess v0.2.9-0.20261019223527-a0c58542bd9d/go.mod h1:P11scgTxMxVVQ8dlM27yNm3Cro40mD0+gHbnqrNGDuY=
++github.com/sagernet/smux v1.5.50-sing-box-mod.1 h1:XkJcivBC9V4wBjiGXIXZ229aZCU1hzcbp6kSkkyQ478=
++github.com/sagernet/smux v1.5.50-sing-box-mod.1/go.mod h1:NjhsCEWedJm7eFLyhuBgIEzwfhRmytrUoiLluxs5Sk8=
+ github.com/shirou/gopsutil/v4 v4.26.10 h1:MJN6euesJx53MVEjscYeyRSRcrdIcy3sz5k9nosjldg=
+ github.com/shirou/gopsutil/v4 v4.26.10/go.mod h1:XpkIrcUMQhwte/dGxu57KtnMMFsbKelI7PP23zweKBk=
+ github.com/sirupsen/logrus v1.4.2/go.mod h1:tLMulIdttU9McNUspp0xgXVQah82FyeX6MwdIuYE2rE=
+@@ -158,7 +202,11 @@ go.uber.org/goleak v1.1.10/go.mod h1:8a7PlsEVH3e/a/GLqe5IIrQx6GzcnRmZEufDUTk4A7A
+ go.uber.org/mock v0.5.2 h1:LbtPTcP8A5k9WPXj54PPPbjcI4Y6lhyOZXn+VS7wNko=
+ go.uber.org/mock v0.5.2/go.mod h1:wLlUxC2vVTPTaE3UD51E0BGOAElKrILxhVSDYQLld5o=
+ go.uber.org/multierr v1.6.0/go.mod h1:cdWPpRnG4AhwMwsgIHip0KRBQjJy5kYEpYjJxpXp9iU=
++go.uber.org/multierr v1.11.0 h1:blXXJkSxSSfBVBlC76pxqeO+LN3aDfLQo+309xJstO0=
++go.uber.org/multierr v1.11.0/go.mod h1:20+QtiLqy0Nd6FdQB9TLXag12DsQkrbs3htMFfDN80Y=
+ go.uber.org/zap v1.18.1/go.mod h1:xg/QME4nWcxGxrpdeYfq7UvYrLh66cuVKdrbD1XF/NI=
++go.uber.org/zap v1.27.1 h1:08RqriUEv8+ArZRYSTXy1LeBScaMpVSTBhCeaZYfMYc=
++go.uber.org/zap v1.27.1/go.mod h1:GB2qFLM7cTU87MWRP2mPIjqfIDnGu+VIO4V/SdhGo2E=
+ go.yaml.in/yaml/v3 v3.0.5 h1:N6y/pJk8buWs9NY5ERU2HSMfm+IuD/OtfdAnq6kESPw=
+ go.yaml.in/yaml/v3 v3.0.5/go.mod h1:HVTZu1O7/Vkt2N+BFy8Zza+lnLsABggaTM2ZpNIGuKg=
+ go4.org/netipx v0.0.0-20260823151212-3075585bcbeb h1:XBM4hvfwGAttkkiTIFfeigdfcL1xIfdKXqFdgiHGtDs=
+@@ -179,6 +227,8 @@ golang.org/x/lint v0.0.0-20190313153728-d0100b6bd8b3/go.mod h1:6SW0HCj/g11FgYtHl
+ golang.org/x/lint v0.0.0-20190930215403-16217165b5de/go.mod h1:6SW0HCj/g11FgYtHlgUYUwCkIfeOF89ocIRzGO/8vkc=
+ golang.org/x/mod v0.2.0/go.mod h1:s0Qsj1ACt9ePp/hMypM3fl4fZqREWJwdYDEqhRiZZUA=
+ golang.org/x/mod v0.3.0/go.mod h1:s0Qsj1ACt9ePp/hMypM3fl4fZqREWJwdYDEqhRiZZUA=
++golang.org/x/mod v0.42.0 h1:ICeL3t2L30ljSPHHxDnR4fqVcBt/zR2zJAb9juavmQg=
++golang.org/x/mod v0.42.0/go.mod h1:u5fzIrRInkL8MaO1cbRkUHT64v303YIT5KEqpNr7jRs=
+ golang.org/x/net v0.0.0-20180724234803-3673e40ba225/go.mod h1:mL1N/T3taQHkDXs73rZJwtUhF3w3ftmwwsq0BUmARs4=
+ golang.org/x/net v0.0.0-20180826012351-8a410e7b638d/go.mod h1:mL1N/T3taQHkDXs73rZJwtUhF3w3ftmwwsq0BUmARs4=
+ golang.org/x/net v0.0.0-20190213061140-3a22650c66bd/go.mod h1:mL1N/T3taQHkDXs73rZJwtUhF3w3ftmwwsq0BUmARs4=

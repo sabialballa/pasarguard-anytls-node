@@ -1,0 +1,5 @@
+* text=auto eol=lf
+*.zip -text
+*.gz -text
+*.patch -text
+

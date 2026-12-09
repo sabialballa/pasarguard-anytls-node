@@ -1,0 +1,14 @@
+/.env
+*.pem
+*.key
+*.crt
+node.env
+*.dump
+__pycache__/
+*.pyc
+/state/
+/node/
+/upstream/
+/runtime/
+/secrets/
+
